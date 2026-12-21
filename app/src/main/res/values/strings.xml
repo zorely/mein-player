@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Mein Player</string>
+    <string name="widget_description">Mein Player 播放控制：目前歌曲與上一首／播放暫停／下一首</string>
+</resources>
