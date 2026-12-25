@@ -8,7 +8,7 @@
 
 | 播放頁（360RA） | 專輯牆 | 歌曲列表 |
 | --- | --- | --- |
-| ![播放頁](docs/screenshots/player.png) | ![專輯牆](docs/screenshots/albums.png) | ![歌曲列表](docs/screenshots/songs.png) |
+| ![播放頁](docs/screenshots/player-live.gif) | ![專輯牆](docs/screenshots/albums.png) | ![歌曲列表](docs/screenshots/songs.png) |
 
 ## 主打功能
 
