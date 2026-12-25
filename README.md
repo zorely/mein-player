@@ -6,9 +6,13 @@
 
 ## 效果圖
 
-| 播放頁（360RA） | 專輯牆 | 歌曲列表 |
+| 播放頁（動態封面） | 歌曲規格詳情 | 音訊分析 |
 | --- | --- | --- |
-| ![播放頁](docs/screenshots/player-live.gif) | ![專輯牆](docs/screenshots/albums.png) | ![歌曲列表](docs/screenshots/songs.png) |
+| ![播放頁](docs/screenshots/player-live.gif) | ![規格詳情](docs/screenshots/spec.jpg) | ![音訊分析](docs/screenshots/analysis.jpg) |
+
+| 歌詞設定 | 專輯牆 | 歌曲列表 |
+| --- | --- | --- |
+| ![歌詞設定](docs/screenshots/lyrics.jpg) | ![專輯牆](docs/screenshots/albums.png) | ![歌曲列表](docs/screenshots/songs.png) |
 
 ## 主打功能
 
