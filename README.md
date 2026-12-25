@@ -4,6 +4,12 @@
 
 純本地音樂播放器，原生 Kotlin + Jetpack Compose + Media3，從零打造。
 
+## 效果圖
+
+| 播放頁（360RA） | 專輯牆 | 歌曲列表 |
+| --- | --- | --- |
+| ![播放頁](docs/screenshots/player.png) | ![專輯牆](docs/screenshots/albums.png) | ![歌曲列表](docs/screenshots/songs.png) |
+
 ## 主打功能
 
 1. **純本地零聯網**：不宣告網路權限、無帳號、無插件、無線上功能，播放本地音樂永遠不受網路影響。
