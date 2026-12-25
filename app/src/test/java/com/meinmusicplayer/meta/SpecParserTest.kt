@@ -134,6 +134,29 @@ class SpecParserTest {
     }
 
     @Test
+    fun mp4Mha1Is360RA() {
+        // mhaC: configurationVersion, profileLevel, referenceChannelLayout,
+        // configLength, config bytes.
+        val mhaC = box("mhaC", concat(
+            byteArrayOf(1, 0x0C, 0x13), u16be(2), byteArrayOf(0x40, 0x00),
+        ))
+        val spec = parse(mp4File("mha1", mhaC, channels = 2, sampleRate = 48000), "m4a")!!
+        assertEquals("MPEG-H", spec.codec)
+        assertEquals(48000, spec.sampleRateHz)
+        assertTrue(spec.is360RA)
+        assertEquals(0x0C, spec.mpegHProfileLevel)
+        assertEquals(0x13, spec.mpegHChannelLayout)
+        assertEquals(null, spec.objectCount)
+    }
+
+    @Test
+    fun mp4Mhm1WithoutMhaCIsStill360RA() {
+        val spec = parse(mp4File("mhm1", ByteArray(0), channels = 2, sampleRate = 48000), "mp4")!!
+        assertTrue(spec.is360RA)
+        assertEquals(null, spec.mpegHProfileLevel)
+    }
+
+    @Test
     fun mp4Ac3() {
         // dac3: fscod0 bsid8 bsmod0 acmod7 lfeon1 bit_rate_code10 (192kbps) reserved
         val bits = BitWriter()

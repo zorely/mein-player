@@ -8,6 +8,10 @@ import android.icu.text.Transliterator
  * available; falls back to the original text otherwise.
  */
 object TextConvert {
+    // Display conversion runs for every visible row on every recomposition;
+    // ICU transliteration is far too slow for that, so memoise results.
+    private val cache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     private val transliterator: Transliterator? by lazy {
         try {
             Transliterator.getInstance("Simplified-Traditional")
@@ -24,29 +28,41 @@ object TextConvert {
         if (text.isNullOrEmpty()) return text ?: ""
         // Fast path: pure ASCII (English titles/names) stays untouched.
         if (text.all { it.code < 128 }) return text
+        cache[text]?.let { return it }
         val tr = transliterator ?: return text
-        return try {
+        val converted = try {
             tr.transliterate(text)
         } catch (t: Throwable) {
             text
         }
+        if (cache.size > 8192) cache.clear()
+        cache[text] = converted
+        return converted
     }
 }
 
 /** Artist display: "歌手（English Name）" whenever an English name is known. */
 object ArtistName {
     private val trailingLatin = Regex("""^(.+?)[\s·・\-–—(（]+([A-Za-z][A-Za-z0-9 .&'’\-]*[A-Za-z0-9])\)?）?$""")
+    private val gluedLatin = Regex("""^([\u4E00-\u9FFF]+)([A-Z][A-Za-z0-9 .&'’\-]*[A-Za-z0-9])$""")
 
     fun split(rawArtist: String, rawArtistEn: String?): Pair<String, String?> {
         val artist = TextConvert.toTraditional(rawArtist.trim())
         val en = rawArtistEn?.trim()?.takeIf { it.isNotEmpty() }
         if (en != null) return artist to en
-        // Tag like "周杰倫 Jay Chou" or "周杰倫 (Jay Chou)": split trailing Latin.
+        // Tag like "周杰倫 Jay Chou", "周杰倫 (Jay Chou)" or "徐佳瑩LaLa Hsu":
+        // split the trailing Latin name off the CJK name.
         if (artist.any { it.code in 0x4E00..0x9FFF }) {
             val m = trailingLatin.matchEntire(artist)
             if (m != null) {
                 val name = m.groupValues[1].trim()
                 val latin = m.groupValues[2].trim()
+                if (name.isNotEmpty() && latin.length >= 2) return name to latin
+            }
+            val glued = gluedLatin.matchEntire(artist)
+            if (glued != null) {
+                val name = glued.groupValues[1].trim()
+                val latin = glued.groupValues[2].trim()
                 if (name.isNotEmpty() && latin.length >= 2) return name to latin
             }
         }

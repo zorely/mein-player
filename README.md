@@ -1,4 +1,6 @@
-# Mein Player
+# Mein Player (Beta)
+
+> Beta 版：最新公開版本以 beta 名義發布，功能持續迭代中。
 
 純本地音樂播放器，原生 Kotlin + Jetpack Compose + Media3，從零打造。
 

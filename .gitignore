@@ -7,3 +7,10 @@ local.properties
 .deps/
 .deps-cache/
 build-manual/
+.shot/
+tools/mpegh/
+tools/libmpegh/
+*.keystore
+*.log
+test-media/
+assets/media-generation-*

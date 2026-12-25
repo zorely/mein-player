@@ -18,11 +18,15 @@ data class Track(
     val mimeType: String? = null,
     val year: Int? = null,
     val genre: String? = null,
+    val composer: String? = null,
+    val comment: String? = null,
+    val releaseDate: String? = null, // full date tag, e.g. 2022-08-12
     val spec: AudioSpec? = null,    // filled lazily by header parsing
     val artworkUri: String? = null, // local artwork content uri if known
     val parentUri: String? = null,  // SAF parent folder document uri, if any
     val relativePath: String? = null, // MediaStore RELATIVE_PATH, if any
     val addedAtEpochMs: Long = 0L,  // for 加入時間 sorting
+    val modifiedAtEpochMs: Long = 0L, // file last-modified, for 修改時間 sorting
 ) {
     val extension: String get() = fileName.substringAfterLast('.', "").lowercase()
 }
@@ -38,24 +42,40 @@ data class AudioSpec(
     val isLossless: Boolean = false,
     val isAtmos: Boolean = false,   // only true with E-AC-3 JOC evidence
     val isAppleLossless: Boolean = false,
+    val is360RA: Boolean = false,   // only true with MPEG-H mha1/mhm1 sample entry
+    val mpegHProfileLevel: Int? = null,      // from mhaC, when present
+    val mpegHChannelLayout: Int? = null,     // referenceChannelLayout from mhaC
+    val objectCount: Int? = null,            // not exposed by mhaC; stays null
+    val isItunesPurchase: Boolean = false,    // local purchase atoms only; buyer/date never shown
+    val isAppleDigitalMaster: Boolean = false, // only with explicit [M] / ADM tag evidence
 ) {
     val isHiRes: Boolean get() = isLossless && (bitDepth ?: 0) >= 24
+    /** Lossless 16Bit+ is HiFi; Hi-Res (24Bit) is also HiFi. */
+    val isHiFi: Boolean get() = isLossless && (bitDepth ?: 0) >= 16
 
-    /** Short human label, e.g. "ALAC 24位元/48kHz" or "AAC 256kbps". */
+    /**
+     * Short human label, e.g. "ALAC 24Bit 48kHz 1757Kbps" or "AAC 48kHz 256Kbps".
+     * E-AC-3 omits the codec word (user: 只留 48kHz 768Kbps; the Dolby
+     * Atmos badge already carries the format family when present).
+     */
     fun label(): String {
         val parts = mutableListOf(codec)
         if (bitDepth != null && sampleRateHz != null) {
             val khz = sampleRateHz / 1000.0
             val khzText = if (khz % 1.0 == 0.0) khz.toInt().toString() else khz.toString()
-            parts += "${bitDepth}位元/${khzText}kHz"
+            parts += "${bitDepth}Bit"
+            parts += "${khzText}kHz"
         } else if (sampleRateHz != null) {
             val khz = sampleRateHz / 1000.0
             val khzText = if (khz % 1.0 == 0.0) khz.toInt().toString() else khz.toString()
             parts += "${khzText}kHz"
         }
-        if (!isLossless && bitrateKbps != null) parts += "${bitrateKbps}kbps"
+        if (bitrateKbps != null) parts += "${bitrateKbps}Kbps"
         return parts.joinToString(" ")
     }
+
+    /** Spec text without the codec, e.g. "48kHz 319kbps" for lossy files. */
+    fun detailLabel(): String = label().removePrefix(codec).trim()
 }
 
 data class AlbumGroup(
@@ -71,7 +91,9 @@ data class AlbumGroup(
     val qualityLabels: List<String>
         get() = tracks.mapNotNull { it.spec?.label() }.distinct()
     val hasHiRes: Boolean get() = tracks.any { it.spec?.isHiRes == true }
+    val hasHiFi: Boolean get() = tracks.any { it.spec?.isHiFi == true }
     val hasAtmos: Boolean get() = tracks.any { it.spec?.isAtmos == true }
+    val has360RA: Boolean get() = tracks.any { it.spec?.is360RA == true }
     val hasAppleLossless: Boolean get() = tracks.any { it.spec?.isAppleLossless == true }
 }
 
@@ -100,6 +122,21 @@ data class LyricLine(
     val transliteration: String? = null,
     val words: List<LyricWord> = emptyList(),
 )
+
+/** Key for the global lyric time offset in the offsets map. */
+const val LYRIC_OFFSET_GLOBAL_KEY = "*global*"
+
+/** Lyric offset range: ±5 seconds, adjusted in 0.1s steps. */
+const val LYRIC_OFFSET_LIMIT_MS = 5_000L
+
+/**
+ * Effective lyric time offset for a track: the per-track value wins,
+ * otherwise the global value, otherwise 0. Positive = lyrics show
+ * earlier (歌詞提前), negative = lyrics show later (歌詞延後).
+ */
+fun effectiveLyricOffsetMs(offsets: Map<String, Long>, trackId: String): Long =
+    (offsets[trackId] ?: offsets[LYRIC_OFFSET_GLOBAL_KEY] ?: 0L)
+        .coerceIn(-LYRIC_OFFSET_LIMIT_MS, LYRIC_OFFSET_LIMIT_MS)
 
 data class Lyrics(
     val lines: List<LyricLine>,

@@ -123,10 +123,26 @@ internal fun mp4IlstItems(source: ByteSource, moov: Mp4Box): Map<String, List<By
     val result = LinkedHashMap<String, MutableList<ByteArray>>()
     for (ilst in ilstCandidates) {
         for (item in mp4Children(source, ilst)) {
-            for (child in mp4Children(source, item)) {
+            val children = mp4Children(source, item)
+            // Freeform item "----": mean + name + data. Keyed as
+            // "----:<name>" so custom fields (e.g. ARTIST_EN) survive.
+            var key = item.type
+            if (item.type == "----") {
+                val nameBox = children.first("name")
+                if (nameBox != null) {
+                    val raw = source.readCapped(nameBox.payloadStart, nameBox.payloadSize)
+                    // name payload: version/flags(4) + UTF-8 name.
+                    if (raw.size > 4) {
+                        val name = String(raw, 4, raw.size - 4, Charsets.UTF_8)
+                            .trim().trim('\u0000')
+                        if (name.isNotEmpty()) key = "----:$name"
+                    }
+                }
+            }
+            for (child in children) {
                 if (child.type == "data" && child.payloadSize > 8) {
                     val payload = source.readCapped(child.payloadStart, child.payloadSize)
-                    if (payload.size > 8) result.getOrPut(item.type) { ArrayList() } += payload
+                    if (payload.size > 8) result.getOrPut(key) { ArrayList() } += payload
                 }
             }
         }

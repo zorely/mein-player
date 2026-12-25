@@ -50,6 +50,9 @@ data class TrackTags(
     val discNumber: Int? = null,
     val year: Int? = null,
     val genre: String? = null,
+    val composer: String? = null,
+    val comment: String? = null,
+    val releaseDate: String? = null,
 )
 
 interface TagExtractorApi {

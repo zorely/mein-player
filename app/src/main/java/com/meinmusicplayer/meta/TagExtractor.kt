@@ -102,6 +102,9 @@ object TagExtractor : TagExtractorApi {
             discNumber = first("DISCNUMBER", "DISC")?.let { parseNumberPair(it) },
             year = first("DATE", "YEAR", "ORIGINALDATE", "ORIGINALYEAR")?.let { parseYear(it) },
             genre = joined("GENRE"),
+            composer = joined("COMPOSER"),
+            comment = first("COMMENT", "DESCRIPTION"),
+            releaseDate = first("DATE", "ORIGINALDATE")?.let { parseFullDate(it) },
         )
     }
 
@@ -111,8 +114,12 @@ object TagExtractor : TagExtractorApi {
         val tag = parseId3(source, offset) ?: return null
         val text = HashMap<String, String>()
         var artistEn: String? = null
+        var comment: String? = null
         for (frame in tag.frames) {
             when (frame.id) {
+                "COMM", "COM" -> {
+                    if (comment == null) comment = parseCommFrame(frame.data)
+                }
                 "TXXX", "TXX" -> {
                     parseTxxxFrame(frame.data)?.let { (description, value) ->
                         val d = description.lowercase()
@@ -144,6 +151,9 @@ object TagExtractor : TagExtractorApi {
             discNumber = pick("TPOS", "TPA")?.let { parseNumberPair(it) },
             year = pick("TDRC", "TYER", "TDOR", "TYE")?.let { parseYear(it) },
             genre = pick("TCON", "TCO")?.let { parseId3Genre(it) },
+            composer = pick("TCOM", "TCM"),
+            comment = comment,
+            releaseDate = pick("TDRC", "TDOR")?.let { parseFullDate(it) },
         )
     }
 
@@ -215,16 +225,29 @@ object TagExtractor : TagExtractorApi {
                 null
             }
         }
+        val artistEn = listOf(
+            "----:ARTIST_EN", "----:artist_en", "----:ARTISTEN",
+            "----:ENGLISHARTIST", "----:Artist (English)",
+            "----:com.apple.iTunes:ARTIST_EN",
+        ).firstNotNullOfOrNull { textItem(it) }
+            // Sort-artist (soar) is often the Latin name; only trust it
+            // when it looks like a real name, not a reading aid.
+            ?: textItem("soar")?.takeIf {
+                it.any { c -> c == ' ' } && it.all { c -> c.code < 128 }
+            }
         return TrackTags(
             title = textItem("\u00A9nam"),
             artist = textItem("\u00A9ART") ?: textItem("aART"),
-            artistEn = null,
+            artistEn = artistEn,
             album = textItem("\u00A9alb"),
             albumArtist = textItem("aART"),
             trackNumber = pairItem("trkn"),
             discNumber = pairItem("disk"),
             year = textItem("\u00A9day")?.let { parseYear(it) },
             genre = genre,
+            composer = textItem("\u00A9wrt"),
+            comment = textItem("\u00A9cmt"),
+            releaseDate = textItem("\u00A9day")?.let { parseFullDate(it) },
         )
     }
 
@@ -233,6 +256,27 @@ object TagExtractor : TagExtractorApi {
     /** "3", "3/12", "03" -> 3 */
     private fun parseNumberPair(value: String): Int? =
         value.trim().substringBefore('/').trim().toIntOrNull()?.takeIf { it > 0 }
+
+    /** COMM frame: encoding(1) language(3) description(NUL) text. */
+    private fun parseCommFrame(data: ByteArray): String? {
+        if (data.size < 5) return null
+        val encoding = data.u8(0)
+        val descLen = id3TerminatedLength(data, 4, data.size, encoding)
+        if (descLen < 0) return null
+        val start = 4 + descLen
+        if (start >= data.size) return null
+        return decodeId3Text(data, start, data.size - start, encoding)
+            .split('\u0000').firstOrNull()?.trim()?.ifEmpty { null }
+    }
+
+    /** Full yyyy-MM-dd when the tag carries month/day, else null. */
+    private fun parseFullDate(value: String): String? {
+        val m = Regex("""(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})""").find(value) ?: return null
+        val y = m.groupValues[1].toInt(); val mo = m.groupValues[2].toInt()
+        val d = m.groupValues[3].toInt()
+        if (mo !in 1..12 || d !in 1..31) return null
+        return "%04d-%02d-%02d".format(y, mo, d)
+    }
 
     /** First plausible 4-digit year in a date string. */
     private fun parseYear(value: String): Int? =

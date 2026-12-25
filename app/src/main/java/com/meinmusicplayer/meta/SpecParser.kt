@@ -99,9 +99,25 @@ object SpecParser : SpecParserApi {
             else -> "MP4"
         }
         val durationSec = mp4DurationSeconds(source, moov)
+        // iTunes purchase / Apple Digital Master: local tags only, no
+        // network. Purchase = apID/purd/cnID atoms present (buyer and
+        // date are never read out or shown). ADM only with explicit
+        // [M] marker or "Apple Digital Master" text in tags — never
+        // inferred from purchase alone.
+        val items = runCatching { mp4IlstItems(source, moov) }.getOrDefault(emptyMap())
+        val isPurchase = items.keys.any { it in setOf("apID", "purd", "cnID", "atID") }
+        val tagText = items.values.flatten().joinToString(" ") { payload ->
+            if (payload.size > 8) String(payload, 8, payload.size - 8, Charsets.UTF_8) else ""
+        }
+        val isAdm = tagText.contains("[M]") ||
+            tagText.contains("Apple Digital Master", ignoreCase = true) ||
+            tagText.contains("Mastered for iTunes", ignoreCase = true)
         for (trak in mp4Children(source, moov).filter { it.type == "trak" }) {
             val spec = parseMp4Track(source, trak, container, durationSec)
-            if (spec != null) return spec
+            if (spec != null) return spec.copy(
+                isItunesPurchase = isPurchase,
+                isAppleDigitalMaster = isAdm,
+            )
         }
         return null
     }
@@ -199,7 +215,7 @@ object SpecParser : SpecParserApi {
                 AudioSpec(
                     codec = "ALAC", container = container,
                     sampleRateHz = sampleRate, bitDepth = bitDepth, channels = channels,
-                    bitrateKbps = avgBitRate?.takeIf { it > 0 },
+                    bitrateKbps = estimatedBitrateKbps() ?: avgBitRate?.takeIf { it > 0 }, // ALAC avgBitRate is often the theoretical PCM rate (2304), prefer real file average
                     isLossless = true, isAppleLossless = true,
                 )
             }
@@ -212,13 +228,19 @@ object SpecParser : SpecParserApi {
                         channels = esds.channels ?: entryChannels,
                         bitrateKbps = esds.avgBitrateKbps ?: estimatedBitrateKbps(),
                     )
-                    0xA6 -> AudioSpec( // E-AC-3 in mp4a: no dec3, so no JOC evidence
-                        codec = "E-AC-3", container = container,
-                        sampleRateHz = esds.sampleRate ?: entrySampleRate,
-                        channels = esds.channels ?: entryChannels,
-                        bitrateKbps = esds.avgBitrateKbps ?: estimatedBitrateKbps(),
-                        isAtmos = false,
-                    )
+                    0xA6 -> {
+                        // E-AC-3 in mp4a: JOC evidence from a dec3 child
+                        // when present (some encoders put it here).
+                        val dec3 = childBytes("dec3")?.let { parseDec3(it) }
+                        AudioSpec(
+                            codec = "E-AC-3", container = container,
+                            sampleRateHz = dec3?.sampleRate ?: esds.sampleRate ?: entrySampleRate,
+                            channels = dec3?.channels ?: esds.channels ?: entryChannels,
+                            bitrateKbps = dec3?.dataRateKbps?.takeIf { it > 0 }
+                                ?: esds.avgBitrateKbps ?: estimatedBitrateKbps(),
+                            isAtmos = dec3?.isAtmos == true,
+                        )
+                    }
                     0x69, 0x6B -> AudioSpec(
                         codec = "MP3", container = container,
                         sampleRateHz = esds.sampleRate ?: entrySampleRate,
@@ -295,6 +317,23 @@ object SpecParser : SpecParserApi {
                     codec = "Opus", container = container,
                     sampleRateHz = sampleRate, channels = channels,
                     bitrateKbps = estimatedBitrateKbps(),
+                )
+            }
+            "mha1", "mhm1" -> {
+                // MPEG-H 3D Audio (360 Reality Audio): mha1 = single stream,
+                // mhm1 = multi-stream. mhaC: configurationVersion(1)
+                // profileLevelIndication(1) referenceChannelLayout(1)
+                // configLength(2) config[]. Object count is not exposed
+                // there, so it stays unknown rather than guessed.
+                val mhaC = childBytes("mhaC")
+                AudioSpec(
+                    codec = "MPEG-H", container = container,
+                    sampleRateHz = entrySampleRate,
+                    channels = entryChannels,
+                    bitrateKbps = estimatedBitrateKbps(),
+                    is360RA = true,
+                    mpegHProfileLevel = mhaC?.takeIf { it.size >= 2 }?.u8(1),
+                    mpegHChannelLayout = mhaC?.takeIf { it.size >= 3 }?.u8(2),
                 )
             }
             ".mp3", "mp4s" -> AudioSpec(
@@ -485,20 +524,30 @@ object SpecParser : SpecParserApi {
     private fun parseFlac(source: ByteSource, offset: Long, container: String): AudioSpec? {
         val blocks = flacBlocks(source, offset) ?: return null
         val streamInfo = blocks.firstOrNull { it.type == 0 } ?: return null
-        return flacStreamInfoSpec(streamInfo.payload, container)
+        return flacStreamInfoSpec(streamInfo.payload, container, source.size)
     }
 
     /** STREAMINFO (34 bytes): sampleRate(20) channels-1(3) bps-1(5) total(36). */
-    private fun flacStreamInfoSpec(info: ByteArray, container: String): AudioSpec? {
+    private fun flacStreamInfoSpec(
+        info: ByteArray, container: String, fileSize: Long = 0,
+    ): AudioSpec? {
         if (info.size < 18) return null
         val bits = BitReader(info, startBit = 10 * 8) // skip block/frame size fields
         val sampleRate = bits.read(20)
         val channels = bits.read(3) + 1
         val bitDepth = bits.read(5) + 1
         if (sampleRate <= 0) return null
+        // Real average bitrate: file bits / duration from total samples.
+        var totalSamples = 0L
+        repeat(36) { totalSamples = (totalSamples shl 1) or bits.read(1).toLong() }
+        val bitrateKbps = if (fileSize > 0 && totalSamples > 0) {
+            (fileSize * 8.0 / (totalSamples.toDouble() / sampleRate) / 1000.0)
+                .roundToInt().takeIf { it in 1..100_000 }
+        } else null
         return AudioSpec(
             codec = "FLAC", container = container,
             sampleRateHz = sampleRate, bitDepth = bitDepth, channels = channels,
+            bitrateKbps = bitrateKbps,
             isLossless = true,
         )
     }

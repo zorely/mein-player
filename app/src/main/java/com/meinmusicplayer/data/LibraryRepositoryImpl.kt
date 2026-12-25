@@ -2,19 +2,30 @@ package com.meinmusicplayer.data
 
 import android.content.ContentUris
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioFormat
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
-import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.util.LruCache
+import android.util.Size
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
+import com.meinmusicplayer.meta.AudioAnalysisResult
+import com.meinmusicplayer.meta.AudioAnalyzer
 import com.meinmusicplayer.meta.ByteSource
 import com.meinmusicplayer.meta.EmbeddedArtwork
 import com.meinmusicplayer.meta.EmbeddedLyrics
 import com.meinmusicplayer.meta.LyricsParser
+import com.meinmusicplayer.meta.MpeghDemux
+import com.meinmusicplayer.meta.readCapped
 import com.meinmusicplayer.meta.SpecParser
 import com.meinmusicplayer.meta.TagExtractor
 import com.meinmusicplayer.meta.TrackTags
@@ -24,6 +35,7 @@ import com.meinmusicplayer.model.LocalPlaylist
 import com.meinmusicplayer.model.Lyrics
 import com.meinmusicplayer.model.ScanProgress
 import com.meinmusicplayer.model.Track
+import com.meinmusicplayer.model.TrackDeleteResult
 import com.meinmusicplayer.util.ArtistName
 import com.meinmusicplayer.util.TextConvert
 import java.io.File
@@ -31,7 +43,9 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
+import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -42,6 +56,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
@@ -80,11 +96,35 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
     private val _playCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
     override val playCounts: StateFlow<Map<String, Int>> = _playCounts.asStateFlow()
 
+    private val _lastPlayedAt = MutableStateFlow<Map<String, Long>>(emptyMap())
+    override val lastPlayedAt: StateFlow<Map<String, Long>> = _lastPlayedAt.asStateFlow()
+
     private val _recentIds = MutableStateFlow<List<String>>(emptyList())
     override val recentIds: StateFlow<List<String>> = _recentIds.asStateFlow()
 
     private val _playlists = MutableStateFlow<List<LocalPlaylist>>(emptyList())
     override val playlists: StateFlow<List<LocalPlaylist>> = _playlists.asStateFlow()
+
+    /** Tracks removed from the library (file kept); excluded from scans. */
+    private val _hiddenIds = MutableStateFlow<Set<String>>(emptySet())
+
+    // Artwork/spec loading gates: a fast scroll must not open hundreds of
+    // files at once (that was the main scroll-jank source with 939 tracks).
+    private val artworkSemaphore = Semaphore(4)
+    private val specSemaphore = Semaphore(3)
+    private val artworkMemory: LruCache<String, Bitmap> = run {
+        val maxKb = (Runtime.getRuntime().maxMemory() / 1024 / 8).toInt().coerceAtLeast(8192)
+        object : LruCache<String, Bitmap>(maxKb) {
+            override fun sizeOf(key: String, value: Bitmap): Int =
+                (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
+    }
+    private val specMemory = ConcurrentHashMap<String, AudioSpec>()
+    private val pendingSpecUpdates = ConcurrentHashMap<String, AudioSpec>()
+    // E-AC-3 specs cached before JOC detection covered mp4a/dec3 may
+    // wrongly say isAtmos=false forever; reparse those once per session.
+    private val atmosRechecked = ConcurrentHashMap.newKeySet<String>()
+    private var specFlushJob: Job? = null
 
     private val libraryFile: File get() = File(appContext.filesDir, LIBRARY_FILE)
     private val personalFile: File get() = File(appContext.filesDir, PERSONAL_FILE)
@@ -99,7 +139,7 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
                 if (libraryFile.isFile) {
                     val root = JsonLite.parse(libraryFile.readText(Charsets.UTF_8)).asJsonObject()
                     val list = root?.get("tracks").asJsonList().orEmpty()
-                    _tracks.value = list.mapNotNull { it.asJsonObject()?.let(::trackFromJson) }
+                    _tracks.value = normalizeArtistEn(list.mapNotNull { it.asJsonObject()?.let(::trackFromJson) })
                 }
             }
             runCatching {
@@ -113,10 +153,20 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
                                 val n = (v as? Number)?.toInt() ?: return@mapNotNull null
                                 k to n
                             }.toMap()
+                        _lastPlayedAt.value = root["lastPlayedAt"].asJsonObject().orEmpty()
+                            .mapNotNull { (k, v) ->
+                                val n = (v as? Number)?.toLong() ?: return@mapNotNull null
+                                k to n
+                            }.toMap()
                         _recentIds.value = root["recentIds"].asJsonList().orEmpty()
                             .mapNotNull { it as? String }.take(RECENT_LIMIT)
                         _playlists.value = root["playlists"].asJsonList().orEmpty()
                             .mapNotNull { it.asJsonObject()?.let(::playlistFromJson) }
+                        _hiddenIds.value = root["hiddenIds"].asJsonList().orEmpty()
+                            .mapNotNull { it as? String }.toSet()
+                        if (_hiddenIds.value.isNotEmpty()) {
+                            _tracks.value = _tracks.value.filter { it.id !in _hiddenIds.value }
+                        }
                     }
                 }
             }
@@ -151,8 +201,10 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
     private fun persistPersonalAsync() {
         val favorites = _favorites.value
         val counts = _playCounts.value
+        val lastPlayed = _lastPlayedAt.value
         val recent = _recentIds.value
         val playlists = _playlists.value
+        val hiddenIds = _hiddenIds.value
         scope.launch {
             persistMutex.withLock {
                 runCatching {
@@ -160,8 +212,10 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
                         "version" to 1L,
                         "favorites" to favorites.toList(),
                         "playCounts" to counts.mapValues { it.value.toLong() },
+                        "lastPlayedAt" to lastPlayed,
                         "recentIds" to recent,
                         "playlists" to playlists.map(::playlistToJson),
+                        "hiddenIds" to hiddenIds.toList(),
                     )
                     writeAtomically(personalFile, JsonLite.stringify(root))
                 }
@@ -195,11 +249,15 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
         "mimeType" to track.mimeType,
         "year" to track.year?.toLong(),
         "genre" to track.genre,
+        "composer" to track.composer,
+        "comment" to track.comment,
+        "releaseDate" to track.releaseDate,
         "spec" to track.spec?.let(::specToJson),
         "artworkUri" to track.artworkUri,
         "parentUri" to track.parentUri,
         "relativePath" to track.relativePath,
         "addedAtEpochMs" to track.addedAtEpochMs,
+        "modifiedAtEpochMs" to track.modifiedAtEpochMs,
     )
 
     private fun trackFromJson(map: Map<String, Any?>): Track? {
@@ -221,11 +279,15 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
             mimeType = map.jsonString("mimeType"),
             year = map.jsonInt("year"),
             genre = map.jsonString("genre"),
+            composer = map.jsonString("composer"),
+            comment = map.jsonString("comment"),
+            releaseDate = map.jsonString("releaseDate"),
             spec = map["spec"].asJsonObject()?.let(::specFromJson),
             artworkUri = map.jsonString("artworkUri"),
             parentUri = map.jsonString("parentUri"),
             relativePath = map.jsonString("relativePath"),
             addedAtEpochMs = map.jsonLong("addedAtEpochMs") ?: 0L,
+            modifiedAtEpochMs = map.jsonLong("modifiedAtEpochMs") ?: 0L,
         )
     }
 
@@ -239,6 +301,12 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
         "isLossless" to spec.isLossless,
         "isAtmos" to spec.isAtmos,
         "isAppleLossless" to spec.isAppleLossless,
+        "is360RA" to spec.is360RA,
+        "mpegHProfileLevel" to spec.mpegHProfileLevel?.toLong(),
+        "mpegHChannelLayout" to spec.mpegHChannelLayout?.toLong(),
+        "objectCount" to spec.objectCount?.toLong(),
+        "isItunesPurchase" to spec.isItunesPurchase,
+        "isAppleDigitalMaster" to spec.isAppleDigitalMaster,
     )
 
     private fun specFromJson(map: Map<String, Any?>): AudioSpec = AudioSpec(
@@ -251,6 +319,12 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
         isLossless = map.jsonBoolean("isLossless") ?: false,
         isAtmos = map.jsonBoolean("isAtmos") ?: false,
         isAppleLossless = map.jsonBoolean("isAppleLossless") ?: false,
+        is360RA = map.jsonBoolean("is360RA") ?: false,
+        mpegHProfileLevel = map.jsonInt("mpegHProfileLevel"),
+        mpegHChannelLayout = map.jsonInt("mpegHChannelLayout"),
+        objectCount = map.jsonInt("objectCount"),
+        isItunesPurchase = map.jsonBoolean("isItunesPurchase") ?: false,
+        isAppleDigitalMaster = map.jsonBoolean("isAppleDigitalMaster") ?: false,
     )
 
     private fun playlistToJson(playlist: LocalPlaylist): Map<String, Any?> = mapOf(
@@ -283,10 +357,63 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
         persistPersonalAsync()
     }
 
+    override fun removeFromLibrary(trackId: String) {
+        _hiddenIds.value = _hiddenIds.value + trackId
+        _tracks.value = _tracks.value.filter { it.id != trackId }
+        _favorites.value = _favorites.value - trackId
+        _recentIds.value = _recentIds.value.filter { it != trackId }
+        _playlists.value = _playlists.value.map {
+            it.copy(trackIds = it.trackIds.filter { id -> id != trackId })
+        }
+        persistPersonalAsync()
+        schedulePersistLibrary()
+    }
+
+    override suspend fun deleteTrackFile(track: Track): TrackDeleteResult =
+        withContext(Dispatchers.IO) {
+            val uri = runCatching { Uri.parse(track.uri) }.getOrNull()
+                ?: return@withContext TrackDeleteResult.Failed("檔案路徑無效")
+            try {
+                val deleted = when (uri.scheme) {
+                    "file" -> uri.path?.let { File(it).delete() } ?: false
+                    else -> {
+                        val rows = appContext.contentResolver.delete(uri, null, null)
+                        if (rows > 0) true
+                        else if (track.parentUri != null) {
+                            // SAF document: needs write grant on the tree.
+                            DocumentsContract.deleteDocument(appContext.contentResolver, uri)
+                        } else false
+                    }
+                }
+                if (deleted) {
+                    removeFromLibrary(track.id)
+                    TrackDeleteResult.Deleted
+                } else {
+                    TrackDeleteResult.Failed("系統不允許刪除這個檔案")
+                }
+            } catch (e: android.app.RecoverableSecurityException) {
+                // Android 10: user consent via the exception's action.
+                TrackDeleteResult.NeedsConsent(e.userAction.actionIntent.intentSender)
+            } catch (e: SecurityException) {
+                if (Build.VERSION.SDK_INT >= 30 && uri.scheme == "content") {
+                    // Android 11+: ask the system for delete consent.
+                    val sender = MediaStore.createDeleteRequest(
+                        appContext.contentResolver, listOf(uri)
+                    ).intentSender
+                    TrackDeleteResult.NeedsConsent(sender)
+                } else {
+                    TrackDeleteResult.Failed("沒有刪除這個檔案的權限")
+                }
+            } catch (e: Exception) {
+                TrackDeleteResult.Failed(e.message ?: "刪除失敗")
+            }
+        }
+
     override fun recordPlay(trackId: String) {
         _playCounts.value = _playCounts.value.toMutableMap().apply {
             this[trackId] = (this[trackId] ?: 0) + 1
         }
+        _lastPlayedAt.value = _lastPlayedAt.value + (trackId to System.currentTimeMillis())
         _recentIds.value = (listOf(trackId) + _recentIds.value.filter { it != trackId })
             .take(RECENT_LIMIT)
         persistPersonalAsync()
@@ -414,18 +541,18 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
     // Scanning (user-triggered only)
     // ------------------------------------------------------------------
 
-    override suspend fun scanMediaStore() {
+    override suspend fun scanMediaStore(silent: Boolean) {
         if (_scanProgress.value.running) return
         _scanProgress.value = ScanProgress(running = true)
         try {
             val fresh = withContext(Dispatchers.IO) { queryMediaStoreAudio() }
-            _tracks.value = mergeAfterMediaStoreScan(fresh)
+            _tracks.value = normalizeArtistEn(mergeAfterMediaStoreScan(fresh))
             persistLibraryNow()
             _scanProgress.value = ScanProgress(
                 scanned = fresh.size,
                 found = fresh.size,
                 running = false,
-                finishedMessage = "掃描完成，共找到 ${fresh.size} 首",
+                finishedMessage = if (silent) null else "掃描完成，共找到 ${fresh.size} 首",
             )
         } catch (e: SecurityException) {
             _scanProgress.value = ScanProgress(
@@ -445,7 +572,7 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
         _scanProgress.value = ScanProgress(running = true)
         try {
             val fresh = withContext(Dispatchers.IO) { walkSafTree(treeUri) }
-            _tracks.value = mergeAfterSafScan(treeUri, fresh)
+            _tracks.value = normalizeArtistEn(mergeAfterSafScan(treeUri, fresh))
             persistLibraryNow()
             _scanProgress.value = ScanProgress(
                 scanned = fresh.size,
@@ -499,19 +626,14 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
             MediaStore.Audio.Media.MIME_TYPE,
             MediaStore.Audio.Media.DISPLAY_NAME,
             MediaStore.Audio.Media.DATE_ADDED,
+            MediaStore.Audio.Media.DATE_MODIFIED,
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            projection += MediaStore.MediaColumns.RELATIVE_PATH
-        } else {
-            @Suppress("DEPRECATION")
-            projection += MediaStore.Audio.Media.DATA
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            // Columns added in API 30; querying them on older systems throws.
-            projection += "album_artist"
-            projection += "disc_number"
-            projection += "genre"
-        }
+        // minSdk 31 (Android 12): RELATIVE_PATH and the API-30 columns
+        // below are always available.
+        projection += MediaStore.MediaColumns.RELATIVE_PATH
+        projection += "album_artist"
+        projection += "disc_number"
+        projection += "genre"
 
         var scanned = 0
         resolver.query(
@@ -533,6 +655,7 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
             val mimeCol = cursor.getColumnIndex(MediaStore.Audio.Media.MIME_TYPE)
             val nameCol = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
             val dateAddedCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_ADDED)
+            val dateModifiedCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_MODIFIED)
             val relativeCol = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
             @Suppress("DEPRECATION")
             val dataCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
@@ -565,11 +688,14 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
                     .takeIf { it > 0 } ?: discFromTrack
                 val rawArtist = cursor.stringOrNull(artistCol).cleanUnknown()
                 var (artist, artistEn) = ArtistName.split(rawArtist ?: "未知歌手", null)
-                // FLAC: MediaStore often drops the English artist name that
-                // Vorbis comments carry. Supplement from the file itself,
-                // scoped to FLAC so a full-library scan stays fast.
+                // MediaStore often drops the English artist name that the
+                // file tags carry (ALAC/M4A included). Supplement from the
+                // file itself when the artist name is CJK and no English
+                // name came from MediaStore.
                 val extension = fileName.substringAfterLast('.', "").lowercase()
-                if (artistEn == null && extension == "flac") {
+                if (artistEn == null && extension in TAG_EXTENSIONS &&
+                    artist.any { it.code in 0x4E00..0x9FFF }
+                ) {
                     val tags = readTags(uri, extension)
                     if (tags != null) {
                         val split = ArtistName.split(
@@ -617,6 +743,11 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
                     } else {
                         0L
                     }) * 1000L,
+                    modifiedAtEpochMs = (if (dateModifiedCol >= 0) {
+                        cursor.getLong(dateModifiedCol)
+                    } else {
+                        0L
+                    }) * 1000L,
                 )
                 result += track
                 seenSecondaryKeys += secondaryKey(track)
@@ -628,7 +759,7 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
         reportProgress(scanned, result.size, "")
 
         // Supplement: extensions MediaStore may index outside Audio.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        run {
             val extras = queryFilesForExtensions(EXTRA_EXTENSIONS)
             for (track in extras) {
                 if (secondaryKey(track) !in seenSecondaryKeys) {
@@ -654,6 +785,7 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
             MediaStore.MediaColumns.MIME_TYPE,
             MediaStore.MediaColumns.SIZE,
             MediaStore.MediaColumns.DATE_ADDED,
+            MediaStore.MediaColumns.DATE_MODIFIED,
             MediaStore.MediaColumns.RELATIVE_PATH,
         )
         val result = ArrayList<Track>()
@@ -664,6 +796,7 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
                 val mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
                 val sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
                 val dateCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED)
+                val modifiedCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
                 val relativeCol = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
                 while (cursor.moveToNext()) {
                     val fileName = cursor.stringOrNull(nameCol) ?: continue
@@ -682,6 +815,7 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
                         parentUri = null,
                         relativePath = relativePath,
                         addedAtEpochMs = (if (dateCol >= 0) cursor.getLong(dateCol) else 0L) * 1000L,
+                        modifiedAtEpochMs = (if (modifiedCol >= 0) cursor.getLong(modifiedCol) else 0L) * 1000L,
                         meta = meta,
                     )
                 }
@@ -723,6 +857,7 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
                         parentUri = dir.uri.toString(),
                         relativePath = null,
                         addedAtEpochMs = runCatching { child.lastModified() }.getOrDefault(0L),
+                        modifiedAtEpochMs = runCatching { child.lastModified() }.getOrDefault(0L),
                         meta = meta,
                     )
                     if (scanned % PROGRESS_EVERY == 0) {
@@ -796,6 +931,7 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
         parentUri: String?,
         relativePath: String?,
         addedAtEpochMs: Long,
+        modifiedAtEpochMs: Long = 0L,
         meta: RetrieverMetadata,
     ): Track {
         // File tags first (FLAC Vorbis comments in particular), platform
@@ -823,11 +959,36 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
             mimeType = mime,
             year = tags?.year ?: meta.year,
             genre = (tags?.genre ?: meta.genre)?.let { TextConvert.toTraditional(it) },
+            composer = tags?.composer?.let { TextConvert.toTraditional(it) },
+            comment = tags?.comment?.let { TextConvert.toTraditional(it) },
+            releaseDate = tags?.releaseDate,
             artworkUri = null,
             parentUri = parentUri,
             relativePath = relativePath,
             addedAtEpochMs = addedAtEpochMs,
+            modifiedAtEpochMs = modifiedAtEpochMs,
         )
+    }
+
+    /**
+     * If any track of an artist carries an English name, every track of
+     * that artist shows it, so list/album/player/notification agree.
+     */
+    private fun normalizeArtistEn(tracks: List<Track>): List<Track> {
+        val enByArtist = HashMap<String, String>()
+        for (track in tracks) {
+            val en = track.artistEn?.takeIf { it.isNotBlank() } ?: continue
+            // Key by the track artist ONLY. Keying by albumArtist too
+            // leaked another singer's English name onto the album
+            // artist (陳慧琳 shown as "Sum Mei & Siu Yee").
+            enByArtist.putIfAbsent(track.artist.trim().lowercase(), en)
+        }
+        if (enByArtist.isEmpty()) return tracks
+        return tracks.map { track ->
+            if (!track.artistEn.isNullOrBlank()) track
+            else enByArtist[track.artist.trim().lowercase()]
+                ?.let { track.copy(artistEn = it) } ?: track
+        }
     }
 
     // ---- Merge helpers ----
@@ -860,7 +1021,7 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
             fresh.filter { secondaryKey(it) !in safKeys },
             previous,
         )
-        return mediaTracks + safTracks
+        return (mediaTracks + safTracks).filter { it.id !in _hiddenIds.value }
     }
 
     private fun mergeAfterSafScan(treeUri: Uri, fresh: List<Track>): List<Track> {
@@ -877,7 +1038,7 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
         val keptDeduped = kept.filter {
             it.id !in freshIds && secondaryKey(it) !in freshKeys
         }
-        return keptDeduped + freshWithSpecs
+        return (keptDeduped + freshWithSpecs).filter { it.id !in _hiddenIds.value }
     }
 
     /** Tree document id embedded in a SAF uri, for same-tree detection. */
@@ -929,35 +1090,103 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
     // ------------------------------------------------------------------
 
     override suspend fun specFor(track: Track): AudioSpec? {
-        track.spec?.let { return it }
-        _tracks.value.firstOrNull { it.id == track.id }?.spec?.let { return it }
-        val spec = withContext(Dispatchers.IO) {
-            runCatching {
-                openByteSource(Uri.parse(track.uri)) { source ->
-                    SpecParser.parse(source, track.extension, track.mimeType)
-                }
-            }.getOrNull()
-        } ?: return null
-        _tracks.value = _tracks.value.map {
-            if (it.id == track.id) it.copy(spec = spec) else it
+        val cached = track.spec ?: specMemory[track.id]
+            ?: _tracks.value.firstOrNull { it.id == track.id }?.spec
+        if (cached != null) {
+            val staleAtmos = cached.codec == "E-AC-3" && !cached.isAtmos &&
+                atmosRechecked.add(track.id)
+            if (!staleAtmos) {
+                specMemory[track.id] = cached
+                return cached
+            }
+            specMemory.remove(track.id)
         }
-        schedulePersistLibrary()
+        // Bounded concurrency + memory cache. Crucially, completing one
+        // spec no longer rewrites the whole track list (that recomposed
+        // and re-sorted the library for every visible row); updates are
+        // batched and flushed once.
+        val spec = specSemaphore.withPermit {
+            specMemory[track.id]?.let { return@withPermit it }
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    openByteSource(Uri.parse(track.uri)) { source ->
+                        SpecParser.parse(source, track.extension, track.mimeType)
+                    }
+                }.getOrNull()
+            }
+        } ?: return null
+        specMemory[track.id] = spec
+        pendingSpecUpdates[track.id] = spec
+        scheduleSpecFlush()
         return spec
+    }
+
+    private fun scheduleSpecFlush() {
+        specFlushJob?.cancel()
+        specFlushJob = scope.launch {
+            delay(SPEC_FLUSH_MS)
+            if (pendingSpecUpdates.isEmpty()) return@launch
+            val updates = HashMap(pendingSpecUpdates)
+            pendingSpecUpdates.keys.removeAll(updates.keys)
+            var changed = false
+            val merged = _tracks.value.map { track ->
+                val spec = updates[track.id]
+                if (spec != null && track.spec != spec) {
+                    changed = true
+                    track.copy(spec = spec)
+                } else {
+                    track
+                }
+            }
+            if (changed) {
+                _tracks.value = merged
+                persistLibraryNow()
+            }
+        }
     }
 
     override suspend fun artworkFor(track: Track, maxSizePx: Int): Bitmap? {
         val target = maxSizePx.coerceAtLeast(64)
-        return withContext(Dispatchers.IO) {
-            // 1) Embedded artwork parsed from the file itself (largest source).
-            runCatching {
+        val bucket = if (target <= 320) "s" else "l"
+        val key = track.id + "#" + bucket
+        artworkMemory.get(key)?.let { return it }
+        return artworkSemaphore.withPermit {
+            artworkMemory.get(key)?.let { return@withPermit it }
+            val bitmap = withContext(Dispatchers.IO) { loadArtwork(track, target, key) }
+            if (bitmap != null) artworkMemory.put(key, bitmap)
+            bitmap
+        }
+    }
+
+    /**
+     * Cover loading, cheapest first: disk thumbnail cache, then the
+     * system MediaStore thumbnail for list sizes, then embedded artwork
+     * parsed from the file (large sizes / SAF files), retriever, album
+     * art uri. Decoded results are written back to the disk cache so a
+     * cold start scrolls without re-opening every audio file.
+     */
+    private fun loadArtwork(track: Track, target: Int, key: String): Bitmap? {
+        val diskFile = artworkDiskFile(key)
+        if (diskFile.isFile) {
+            decodeSampledFile(diskFile, target)?.let { return it }
+        }
+        var bitmap: Bitmap? = null
+        if (target <= 512) {
+            bitmap = runCatching {
+                appContext.contentResolver.loadThumbnail(
+                    Uri.parse(track.uri), Size(target, target), null,
+                )
+            }.getOrNull()
+        }
+        if (bitmap == null) {
+            bitmap = runCatching {
                 openByteSource(Uri.parse(track.uri)) { source ->
                     EmbeddedArtwork.extract(source, track.extension)
                 }
-            }.getOrNull()?.let { bytes ->
-                decodeSampled(bytes, target)?.let { return@withContext it }
-            }
-            // 2) Platform retriever embedded picture.
-            runCatching {
+            }.getOrNull()?.let { decodeSampled(it, target) }
+        }
+        if (bitmap == null) {
+            bitmap = runCatching {
                 val retriever = MediaMetadataRetriever()
                 try {
                     retriever.setDataSource(appContext, Uri.parse(track.uri))
@@ -965,20 +1194,65 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
                 } finally {
                     runCatching { retriever.release() }
                 }
-            }.getOrNull()?.let { bytes ->
-                decodeSampled(bytes, target)?.let { return@withContext it }
-            }
-            // 3) MediaStore album art uri, if known.
-            track.artworkUri?.let { artworkUri ->
+            }.getOrNull()?.let { decodeSampled(it, target) }
+        }
+        if (bitmap == null) {
+            bitmap = track.artworkUri?.let { artworkUri ->
                 runCatching {
                     appContext.contentResolver.openInputStream(Uri.parse(artworkUri))
                         ?.use { it.readBytes() }
-                }.getOrNull()?.let { bytes ->
-                    decodeSampled(bytes, target)?.let { return@withContext it }
-                }
+                }.getOrNull()?.let { decodeSampled(it, target) }
             }
-            null
         }
+        if (bitmap != null) writeArtworkDiskCache(diskFile, bitmap)
+        return bitmap
+    }
+
+    private fun artworkDiskFile(key: String): File {
+        val dir = File(appContext.cacheDir, "artwork-v103")
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(key.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        return File(dir, "$digest.jpg")
+    }
+
+    private fun writeArtworkDiskCache(file: File, bitmap: Bitmap) {
+        runCatching {
+            file.parentFile?.mkdirs()
+            file.outputStream().use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 88, out)
+            }
+            pruneArtworkDiskCache(file.parentFile)
+        }
+    }
+
+    private fun pruneArtworkDiskCache(dir: File?) {
+        if (dir == null) return
+        val files = dir.listFiles()?.filter { it.isFile } ?: return
+        var total = files.sumOf { it.length() }
+        if (total <= ARTWORK_DISK_LIMIT_BYTES) return
+        for (file in files.sortedBy { it.lastModified() }) {
+            if (total <= ARTWORK_DISK_LIMIT_BYTES) break
+            total -= file.length()
+            file.delete()
+        }
+    }
+
+    private fun decodeSampledFile(file: File, maxSizePx: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sampleSize = 1
+        while (
+            bounds.outWidth / (sampleSize * 2) >= maxSizePx &&
+            bounds.outHeight / (sampleSize * 2) >= maxSizePx
+        ) {
+            sampleSize *= 2
+        }
+        return BitmapFactory.decodeFile(
+            file.absolutePath,
+            BitmapFactory.Options().apply { inSampleSize = sampleSize },
+        )
     }
 
     /**
@@ -1011,44 +1285,136 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
         return scaled
     }
 
-    override suspend fun dynamicCoverFor(track: Track): Uri? {
-        return withContext(Dispatchers.IO) {
-            val siblings = listSiblings(track)
-            if (siblings.isEmpty()) return@withContext null
-            val albumNames = setOf(
-                track.album.lowercase(),
-                TextConvert.toTraditional(track.album).lowercase(),
-            )
-            val candidates = siblings.filter { sibling ->
-                sibling.name != track.fileName &&
-                    sibling.extension in VIDEO_EXTENSIONS &&
-                    (dynamicCoverPriority(sibling.baseName) != null ||
-                        sibling.baseName.lowercase() in albumNames ||
-                        TextConvert.toTraditional(sibling.baseName).lowercase() in albumNames)
+    private data class DynamicCoverSearch(
+        val chosen: Sibling?,
+        val reason: String,
+        val siblingCount: Int,
+        val videoNames: List<String>,
+        val searchedPaths: List<String>,
+    )
+
+    private fun searchDynamicCover(rawTrack: Track, preferTall: Boolean = false): DynamicCoverSearch {
+        val track = resolvedTrack(rawTrack)
+        val searched = ArrayList<String>()
+        // Same folder first; album parent folder as fallback (animated
+        // artwork sometimes sits one level above the disc folder).
+        val siblingSets = ArrayList<List<Sibling>>()
+        siblingSets += listSiblings(track)
+        searched += track.relativePath ?: track.parentUri ?: "(無路徑資訊)"
+        val parentPath = track.relativePath?.trim('/')?.substringBeforeLast('/', "")
+            ?.takeIf { it.isNotEmpty() && it != track.relativePath?.trim('/') }
+        if (parentPath != null) {
+            siblingSets += listMediaStoreSiblings(parentPath)
+            searched += parentPath
+        }
+        var siblingCount = 0
+        val allVideos = ArrayList<Sibling>()
+        for (siblings in siblingSets) {
+            siblingCount += siblings.size
+            val videos = siblings.filter {
+                it.name != track.fileName && it.extension in VIDEO_EXTENSIONS
             }
-            candidates.minByOrNull { sibling ->
-                dynamicCoverPriority(sibling.baseName) ?: DYNAMIC_ALBUM_NAME_PRIORITY
-            }?.uri
+            allVideos += videos
+            if (videos.isEmpty()) continue
+            val knownNames = setOf(
+                track.album, track.title,
+                track.fileName.substringBeforeLast('.'),
+            ).flatMap {
+                listOf(it.lowercase(), TextConvert.toTraditional(it).lowercase())
+            }.toSet()
+            val named = videos.filter { sibling ->
+                dynamicCoverPriority(sibling.baseName, preferTall) != null ||
+                    sibling.baseName.lowercase() in knownNames ||
+                    TextConvert.toTraditional(sibling.baseName).lowercase() in knownNames
+            }
+            when {
+                named.isNotEmpty() -> {
+                    val chosen = named.minByOrNull { sibling ->
+                        dynamicCoverPriority(sibling.baseName, preferTall) ?: DYNAMIC_ALBUM_NAME_PRIORITY
+                    }
+                    return DynamicCoverSearch(chosen, "命名命中", siblingCount,
+                        allVideos.map { it.name }, searched)
+                }
+                // One lone video beside the album tracks is the animated
+                // cover in practice; several means music videos, skip.
+                videos.size == 1 -> return DynamicCoverSearch(
+                    videos.first(), "同資料夾唯一影片", siblingCount,
+                    allVideos.map { it.name }, searched)
+                else -> return DynamicCoverSearch(
+                    null, "同資料夾有多支影片且命名未命中，避免誤播 MV",
+                    siblingCount, allVideos.map { it.name }, searched)
+            }
+        }
+        val reason = when {
+            siblingCount == 0 -> "同資料夾查不到任何檔案（權限或路徑問題）"
+            allVideos.isEmpty() -> "同資料夾沒有 mp4/mov/webm/m4v 影片"
+            else -> "未命中"
+        }
+        return DynamicCoverSearch(null, reason, siblingCount,
+            allVideos.map { it.name }, searched)
+    }
+
+    override suspend fun dynamicCoverFor(track: Track, preferTall: Boolean): Uri? =
+        withContext(Dispatchers.IO) { searchDynamicCover(track, preferTall).chosen?.uri }
+
+    override suspend fun dynamicCoverDiagnostic(rawTrack: Track): String =
+        withContext(Dispatchers.IO) {
+            val track = resolvedTrack(rawTrack)
+            val result = searchDynamicCover(track, preferTall = false)
+            val tallResult = searchDynamicCover(track, preferTall = true)
+            val videoPermission = if (Build.VERSION.SDK_INT >= 33) {
+                val granted = appContext.checkSelfPermission(
+                    android.Manifest.permission.READ_MEDIA_VIDEO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (granted) "已授權" else "未授權（查不到影片）"
+            } else "舊版儲存權限"
+            buildString {
+                appendLine("歌曲：${track.title}")
+                appendLine("檔案：${track.fileName}")
+                appendLine("資料夾：${track.relativePath ?: track.parentUri ?: "未知"}")
+                appendLine("影片權限 READ_MEDIA_VIDEO：$videoPermission")
+                appendLine("搜尋路徑：${result.searchedPaths.joinToString("、")}")
+                appendLine("同資料夾檔案數：${result.siblingCount}")
+                appendLine("找到的影片：${result.videoNames.ifEmpty { listOf("（無）") }.joinToString("、")}")
+                appendLine("選用（方形）：${result.chosen?.name ?: "（無）"}")
+                appendLine("選用（直式）：${tallResult.chosen?.name ?: "（無）"}")
+                append("結果：${result.reason}")
+            }
+        }
+
+    /**
+     * Animated-cover name score (lower wins). Apple-style sidecars are
+     * exactly square_animated_artwork / tall_animated_artwork; the old
+     * prefix-only rule missed those (animated is not at the start), and
+     * with two videos present the search gave up entirely.
+     */
+    private fun dynamicCoverPriority(baseName: String, preferTall: Boolean = false): Int? {
+        val lower = baseName.lowercase()
+        val preferred = if (preferTall) "tall_animated_artwork" else "square_animated_artwork"
+        val other = if (preferTall) "square_animated_artwork" else "tall_animated_artwork"
+        return when {
+            lower == preferred -> 0
+            lower == other -> 1
+            lower.contains("animated_artwork") -> 2
+            lower.contains("animated") || lower.contains("動態封面") -> 3
+            lower.contains("motion") -> 4
+            lower == "cover" || lower == "artwork" || lower == "front" ||
+                lower == "albumart" || lower == "封面" -> 5
+            lower.startsWith("cover") || lower.startsWith("artwork") ||
+                lower.startsWith("opening") || lower.startsWith("loop") ||
+                lower.startsWith("dynamic") || lower.startsWith("封面") -> 6
+            else -> null
         }
     }
 
-    /** cover.* first, then opening.*, then artwork.*; null if not a cover. */
-    private fun dynamicCoverPriority(baseName: String): Int? {
-        val lower = baseName.lowercase()
-        val prefixes = listOf("cover", "opening", "artwork")
-        for ((index, prefix) in prefixes.withIndex()) {
-            if (lower == prefix) return index
-            if (lower.startsWith(prefix)) {
-                val next = lower[prefix.length]
-                // "cover-art", "cover 1", "cover_2" yes; "coverage" no.
-                if (!next.isLetter()) return index
-            }
-        }
-        return null
-    }
+    // Parsed-lyrics cache: player page and lyrics page both ask, and
+    // every track change used to re-query MediaStore siblings, re-read
+    // and re-parse the sidecar (slow lyric display). Empty = no lyrics.
+    private val lyricsCache = java.util.concurrent.ConcurrentHashMap<String, Lyrics>()
 
     override suspend fun lyricsFor(track: Track): Lyrics? {
-        return withContext(Dispatchers.IO) {
+        lyricsCache[track.id]?.let { return it.takeIf { l -> l.lines.isNotEmpty() } }
+        val result = withContext(Dispatchers.IO) {
             val siblings = listSiblings(track)
             val baseName = track.fileName.substringBeforeLast('.')
             // Sidecar priority: .ttml, then .lrc, then embedded lyrics.
@@ -1075,6 +1441,9 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
                 }
             }.getOrNull()?.takeIf { it.lines.isNotEmpty() }
         }
+        if (lyricsCache.size > 128) lyricsCache.clear()
+        lyricsCache[track.id] = result ?: Lyrics(emptyList(), "")
+        return result
     }
 
     /** Read a local text file: UTF-8 first, then UTF-16 / Big5 fallbacks. */
@@ -1135,6 +1504,61 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
         return pairs > 0 && (evenNul > pairs / 2 || oddNul > pairs / 2)
     }
 
+    /**
+     * Older cached tracks may lack fileName/relativePath/parentUri
+     * (diagnostic showed empty file + unknown folder), which made the
+     * dynamic-cover search give up with no path at all. Re-resolve
+     * name + relative path live from the track uri (and, failing
+     * that, by display name in the Files collection) so a manual
+     * re-fetch can still find same-folder artwork.
+     */
+    private fun resolvedTrack(track: Track): Track {
+        if (track.fileName.isNotBlank() &&
+            (!track.relativePath.isNullOrBlank() || !track.parentUri.isNullOrBlank())
+        ) return track
+        var name = track.fileName
+        var relative = track.relativePath?.takeIf { it.isNotBlank() }
+        val resolver = appContext.contentResolver
+        runCatching {
+            resolver.query(
+                Uri.parse(track.uri),
+                arrayOf(
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.RELATIVE_PATH,
+                ),
+                null, null, null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    if (name.isBlank()) {
+                        name = cursor.getString(0) ?: name
+                    }
+                    if (relative.isNullOrBlank()) {
+                        relative = cursor.getString(1)?.takeIf { it.isNotBlank() }
+                    }
+                }
+            }
+        }
+        if (relative.isNullOrBlank() && name.isNotBlank()) {
+            runCatching {
+                resolver.query(
+                    MediaStore.Files.getContentUri("external"),
+                    arrayOf(MediaStore.MediaColumns.RELATIVE_PATH),
+                    "${MediaStore.MediaColumns.DISPLAY_NAME} = ?",
+                    arrayOf(name), null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        relative = cursor.getString(0)?.takeIf { it.isNotBlank() }
+                    }
+                }
+            }
+        }
+        if (relative.isNullOrBlank() && track.folder.isNotBlank()) {
+            relative = track.folder
+        }
+        if (name == track.fileName && relative == track.relativePath) return track
+        return track.copy(fileName = name, relativePath = relative)
+    }
+
     // ---- Sibling listing (sidecars / dynamic covers) ----
 
     private data class Sibling(val name: String, val uri: Uri) {
@@ -1142,14 +1566,14 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
         val extension: String get() = name.substringAfterLast('.', "").lowercase()
     }
 
-    private fun listSiblings(track: Track): List<Sibling> {
+    private fun listSiblings(rawTrack: Track): List<Sibling> {
+        val track = resolvedTrack(rawTrack)
         // SAF tracks know their parent folder document uri.
         track.parentUri?.let { parent ->
             return listSafSiblings(Uri.parse(parent))
         }
         // MediaStore tracks: same RELATIVE_PATH in the Files collection.
         val relativePath = track.relativePath ?: return emptyList()
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return emptyList()
         return listMediaStoreSiblings(relativePath)
     }
 
@@ -1187,29 +1611,571 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
 
     private fun listMediaStoreSiblings(relativePath: String): List<Sibling> {
         val resolver = appContext.contentResolver
-        val filesUri = MediaStore.Files.getContentUri("external")
         val result = ArrayList<Sibling>()
-        runCatching {
-            resolver.query(
-                filesUri,
-                arrayOf(
-                    MediaStore.MediaColumns._ID,
-                    MediaStore.MediaColumns.DISPLAY_NAME,
-                ),
-                "${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
-                arrayOf(relativePath),
-                null,
-            )?.use { cursor ->
-                val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
-                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
-                while (cursor.moveToNext()) {
-                    val name = cursor.getString(nameCol) ?: continue
-                    val uri = ContentUris.withAppendedId(filesUri, cursor.getLong(idCol))
-                    result += Sibling(name, uri)
+        val seenNames = HashSet<String>()
+        // Files covers sidecars; Video covers animated-cover clips that
+        // MediaStore indexes as video rather than generic files.
+        val collections = listOf(
+            MediaStore.Files.getContentUri("external"),
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+        )
+        for (collection in collections) {
+            runCatching {
+                resolver.query(
+                    collection,
+                    arrayOf(
+                        MediaStore.MediaColumns._ID,
+                        MediaStore.MediaColumns.DISPLAY_NAME,
+                    ),
+                    "${MediaStore.MediaColumns.RELATIVE_PATH} IN (?, ?)",
+                    arrayOf(relativePath.trim('/'), relativePath.trim('/') + "/"),
+                    null,
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                    val nameCol = cursor.getColumnIndexOrThrow(
+                        MediaStore.MediaColumns.DISPLAY_NAME
+                    )
+                    while (cursor.moveToNext()) {
+                        val name = cursor.getString(nameCol) ?: continue
+                        if (!seenNames.add(name.lowercase())) continue
+                        val uri = ContentUris.withAppendedId(
+                            collection, cursor.getLong(idCol)
+                        )
+                        result += Sibling(name, uri)
+                    }
                 }
             }
         }
         return result
+    }
+
+
+    override suspend fun trackTagsFor(track: Track): TrackTags? =
+        withContext(Dispatchers.IO) { readTags(Uri.parse(track.uri), track.extension) }
+
+    override suspend fun artworkInfoFor(track: Track): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val bytes = openByteSource(Uri.parse(track.uri)) { source ->
+                EmbeddedArtwork.extract(source, track.extension)
+            } ?: run {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(appContext, Uri.parse(track.uri))
+                    retriever.embeddedPicture
+                } finally {
+                    runCatching { retriever.release() }
+                }
+            } ?: return@runCatching null
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            val format = when {
+                bytes.size > 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() -> "JPEG"
+                bytes.size > 4 && bytes[1] == 'P'.code.toByte() -> "PNG"
+                bytes.size > 4 && bytes[0] == 'R'.code.toByte() -> "WebP"
+                else -> opts.outMimeType?.substringAfter('/')?.uppercase() ?: "圖片"
+            }
+            if (opts.outWidth > 0) {
+                "${opts.outWidth}x${opts.outHeight} $format 已嵌入專輯封面 (${bytes.size} 位元組)"
+            } else {
+                "$format 已嵌入專輯封面 (${bytes.size} 位元組)"
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Decode the whole file locally and measure it. Prefers the built-in
+     * FFmpeg software decoder (same path playback uses for ALAC, whose
+     * platform decoder is unreliable/absent); falls back to MediaCodec for
+     * codecs FFmpeg does not cover; MPEG-H/360RA uses the bundled
+     * decoders (libmpegh 24/32-bit or Fraunhofer, per settings). Returns null
+     * (honestly) only when neither can decode the file.
+     */
+    override suspend fun analyzeAudio(track: Track): AudioAnalysisResult? =
+        withContext(Dispatchers.IO) {
+            // MPEG-H/360RA: neither FFmpeg nor the platform codec can
+            // decode it. Analysis follows the same decoder setting as
+            // playback: libmpegh (native 24/32-bit) when chosen, else
+            // Fraunhofer; the other decoder stays as fallback.
+            if (track.spec?.is360RA == true) {
+                val prefs = appContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                val choice = prefs.getString("mpegh_decoder", "libmpegh") ?: "libmpegh"
+                val pcmBits = if (prefs.getInt("mpegh_pcm_bits", 32) == 24) 24 else 32
+                val libFirst = choice != "fraunhofer"
+                // No silent fallback: if the chosen decoder fails, the
+                // result label must say so and why.
+                var firstError: String? = null
+                val primary = runCatching { decodeAndAnalyzeMpegh(track, libFirst, pcmBits) }
+                    .onFailure { firstError = it.message ?: it.javaClass.simpleName }
+                    .getOrNull()
+                if (primary == null && firstError == null) {
+                    firstError = if (libFirst) {
+                        if (!com.meinmusicplayer.playback.LibMpeghLibrary.isAvailable)
+                            "libmpegh 原生庫未載入" else "libmpegh 未解出取樣"
+                    } else "Fraunhofer 未解出取樣"
+                }
+                primary ?: runCatching { decodeAndAnalyzeMpegh(track, !libFirst, pcmBits) }
+                    .getOrNull()?.let { fallback ->
+                        val chosen = if (libFirst) "libmpegh" else "Fraunhofer"
+                        fallback.copy(
+                            decodeFormatLabel =
+                                (fallback.decodeFormatLabel ?: "") +
+                                    "（備援：$chosen 分析失敗" +
+                                    (firstError?.let { "，$it" } ?: "") + "）",
+                        )
+                    }
+                    ?: runCatching { decodeAndAnalyzeFfmpeg(track) }.getOrNull()
+                    ?: runCatching { decodeAndAnalyze(track) }.getOrNull()
+            } else {
+                runCatching { decodeAndAnalyzeFfmpeg(track) }.getOrNull()
+                    ?: runCatching { decodeAndAnalyze(track) }.getOrNull()
+            }
+        }
+
+    /**
+     * MPEG-H (360RA) analysis: demux the mha1/mhm1 sample table locally
+     * and decode every sample (stereo render like playback), feeding the
+     * PCM into the same analyzer as every other format. libmpegh keeps
+     * its native 24/32-bit depth (handed over as float32, exact for
+     * 24-bit); Fraunhofer outputs 16-bit PCM.
+     */
+    private fun decodeAndAnalyzeMpegh(
+        track: Track,
+        useLibMpegh: Boolean,
+        pcmBits: Int,
+    ): AudioAnalysisResult? {
+        if (useLibMpegh) {
+            if (!com.meinmusicplayer.playback.LibMpeghLibrary.isAvailable) return null
+        } else if (!runCatching {
+                androidx.media3.decoder.mpegh.MpeghLibrary.isAvailable()
+            }.getOrDefault(false)
+        ) return null
+        return openByteSource(Uri.parse(track.uri)) { source ->
+            val mpegh = MpeghDemux.parse(source) ?: return@openByteSource null
+            val mime = if (mpegh.sampleEntryType == "mha1") {
+                androidx.media3.common.MimeTypes.AUDIO_MPEGH_MHA1
+            } else {
+                androidx.media3.common.MimeTypes.AUDIO_MPEGH_MHM1
+            }
+            val format = androidx.media3.common.Format.Builder()
+                .setSampleMimeType(mime)
+                .setChannelCount(2)
+                .setSampleRate(if (mpegh.sampleRateHz > 0) mpegh.sampleRateHz else 48000)
+                .setInitializationData(
+                    mpegh.mhaConfig?.let { listOf(it) } ?: emptyList()
+                )
+                .build()
+            val libDecoder = if (useLibMpegh) runCatching {
+                com.meinmusicplayer.playback.LibMpeghDecoder(format, pcmBits, 16, 16)
+            }.getOrNull() ?: return@openByteSource null else null
+            val fraunhoferDecoder = if (useLibMpegh) null else
+                androidx.media3.decoder.mpegh.MpeghDecoder(format, 16, 16)
+            try {
+                var analyzer: AudioAnalyzer? = null
+                var sampleIndex = 0
+                var inputDone = false
+                var outputDone = false
+                val deadline = System.currentTimeMillis() + 10 * 60 * 1000L
+                while (!outputDone && System.currentTimeMillis() < deadline) {
+                    var progressed = false
+                    if (!inputDone) {
+                        // Branch on the chosen decoder, not on null:
+                        // dequeue returns null when buffers are exhausted,
+                        // and an Elvis chain would fall into the null
+                        // other decoder (the analysis NPE).
+                        val input = if (libDecoder != null) {
+                            libDecoder.dequeueInputBuffer()
+                        } else {
+                            fraunhoferDecoder!!.dequeueInputBuffer()
+                        }
+                        if (input != null) {
+                            progressed = true
+                            val eos = sampleIndex >= mpegh.samples.size
+                            if (eos) {
+                                input.clear()
+                                input.addFlag(
+                                    androidx.media3.common.C.BUFFER_FLAG_END_OF_STREAM
+                                )
+                            } else {
+                                val (offset, size) = mpegh.samples[sampleIndex]
+                                val bytes = source.readCapped(offset, size.toLong())
+                                input.ensureSpaceForWrite(bytes.size)
+                                val buffer = input.data!!
+                                buffer.clear()
+                                buffer.put(bytes)
+                                buffer.flip()
+                                input.timeUs = if (track.durationMs > 0 &&
+                                    mpegh.samples.isNotEmpty()
+                                ) {
+                                    track.durationMs * 1000L * sampleIndex /
+                                        mpegh.samples.size
+                                } else 0L
+                                sampleIndex++
+                            }
+                            if (libDecoder != null) libDecoder.queueInputBuffer(input)
+                            else fraunhoferDecoder!!.queueInputBuffer(input)
+                            if (eos) inputDone = true
+                        }
+                    }
+                    val output = if (libDecoder != null) {
+                        libDecoder.dequeueOutputBuffer()
+                    } else {
+                        fraunhoferDecoder!!.dequeueOutputBuffer()
+                    }
+                    if (output != null) {
+                        progressed = true
+                        if (output.isEndOfStream) {
+                            outputDone = true
+                        } else if (!output.shouldBeSkipped) {
+                            val sampleRate = libDecoder?.outSampleRate
+                                ?: fraunhoferDecoder!!.sampleRate
+                            val channels = (libDecoder?.outChannels
+                                ?: fraunhoferDecoder!!.channelCount).coerceAtLeast(1)
+                            if (analyzer == null && sampleRate > 0) {
+                                val expected = if (track.durationMs > 0) {
+                                    sampleRate.toLong() * track.durationMs / 1000
+                                } else 0L
+                                analyzer = AudioAnalyzer(sampleRate, channels, expected)
+                            }
+                            val buffer = output.data
+                            if (analyzer != null && buffer != null &&
+                                buffer.remaining() > 0
+                            ) {
+                                val samples = if (libDecoder != null) {
+                                    // libmpegh hands over float32 samples
+                                    // converted from native 24/32-bit PCM.
+                                    val fb = buffer.asFloatBuffer()
+                                    FloatArray(fb.remaining()).also { fb.get(it) }
+                                } else {
+                                    // MpeghDecoder outputs 16-bit PCM.
+                                    val sb = buffer.asShortBuffer()
+                                    FloatArray(sb.remaining()) { sb.get(it) / 32768f }
+                                }
+                                val frames = samples.size / channels
+                                if (frames > 0) analyzer.feed(samples, frames)
+                            }
+                        }
+                        output.release()
+                    }
+                    if (!progressed) Thread.sleep(2)
+                }
+                analyzer?.finish()?.copy(
+                    decodeFormatLabel = if (useLibMpegh)
+                        "PCM ${pcmBits}Bit 立體聲（libmpegh 解碼渲染）"
+                    else "PCM 16Bit 立體聲（Fraunhofer 解碼渲染）"
+                )
+            } finally {
+                runCatching { libDecoder?.release() }
+                runCatching { fraunhoferDecoder?.release() }
+            }
+        }
+    }
+
+    /**
+     * FFmpeg software decode via media3's FfmpegAudioDecoder. The class is
+     * package-private in the pinned media3-ffmpeg-decoder 1.5.0+1, so it is
+     * instantiated reflectively; any failure returns null and the caller
+     * falls back to MediaCodec.
+     */
+    private fun decodeAndAnalyzeFfmpeg(track: Track): AudioAnalysisResult? {
+        if (!runCatching {
+                androidx.media3.decoder.ffmpeg.FfmpegLibrary.isAvailable()
+            }.getOrDefault(false)
+        ) return null
+        val extractor = MediaExtractor()
+        var decoder: Any? = null
+        try {
+            extractor.setDataSource(appContext, Uri.parse(track.uri), null)
+            var trackIndex = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val f = extractor.getTrackFormat(i)
+                val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/")) { trackIndex = i; format = f; break }
+            }
+            if (trackIndex < 0 || format == null) return null
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: return null
+            if (!androidx.media3.decoder.ffmpeg.FfmpegLibrary.supportsFormat(mime)) {
+                return null
+            }
+            extractor.selectTrack(trackIndex)
+            val csd = (0 until 4).mapNotNull { i ->
+                val key = "csd-$i"
+                if (format.containsKey(key)) {
+                    format.getByteBuffer(key)?.let { buf ->
+                        ByteArray(buf.remaining()).also { buf.duplicate().get(it) }
+                    }
+                } else null
+            }
+            val media3Format = androidx.media3.common.Format.Builder()
+                .setSampleMimeType(mime)
+                .setChannelCount(
+                    if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT))
+                        format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2
+                )
+                .setSampleRate(
+                    if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE))
+                        format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 48000
+                )
+                .setInitializationData(csd)
+                .build()
+            val decoderClass = Class.forName(
+                "androidx.media3.decoder.ffmpeg.FfmpegAudioDecoder"
+            )
+            val ctor = decoderClass.getDeclaredConstructor(
+                androidx.media3.common.Format::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType,
+            )
+            ctor.isAccessible = true
+            // Float output so 24-bit sources keep their depth in analysis.
+            decoder = ctor.newInstance(media3Format, 16, 16, 1 shl 20, true)
+            val dequeueInput = decoderClass.getMethod("dequeueInputBuffer")
+            val queueInput = decoderClass.getMethod(
+                "queueInputBuffer",
+                androidx.media3.decoder.DecoderInputBuffer::class.java,
+            )
+            val dequeueOutput = decoderClass.getMethod("dequeueOutputBuffer")
+            val getSampleRate = decoderClass.getMethod("getSampleRate")
+            val getChannelCount = decoderClass.getMethod("getChannelCount")
+            val getEncoding = decoderClass.getMethod("getEncoding")
+            val padding = androidx.media3.decoder.ffmpeg.FfmpegLibrary
+                .getInputBufferPaddingSize()
+
+            var analyzer: AudioAnalyzer? = null
+            var inputDone = false
+            var outputDone = false
+            val deadline = System.currentTimeMillis() + 10 * 60 * 1000L
+            while (!outputDone && System.currentTimeMillis() < deadline) {
+                var progressed = false
+                if (!inputDone) {
+                    val input = dequeueInput.invoke(decoder)
+                        as? androidx.media3.decoder.DecoderInputBuffer
+                    if (input != null) {
+                        progressed = true
+                        val sampleSize = extractor.sampleSize
+                        if (sampleSize < 0) {
+                            input.clear()
+                            input.addFlag(
+                                androidx.media3.common.C.BUFFER_FLAG_END_OF_STREAM
+                            )
+                            queueInput.invoke(decoder, input)
+                            inputDone = true
+                        } else {
+                            input.ensureSpaceForWrite(
+                                sampleSize.toInt() + padding
+                            )
+                            val buffer = input.data!!
+                            buffer.clear()
+                            val size = extractor.readSampleData(buffer, 0)
+                            if (size < 0) {
+                                input.clear()
+                                input.addFlag(
+                                    androidx.media3.common.C.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                queueInput.invoke(decoder, input)
+                                inputDone = true
+                            } else {
+                                // Zero the FFmpeg padding area past the data.
+                                buffer.position(size)
+                                buffer.limit(size + padding)
+                                while (buffer.hasRemaining()) buffer.put(0)
+                                buffer.position(0)
+                                buffer.limit(size)
+                                input.timeUs = extractor.sampleTime
+                                queueInput.invoke(decoder, input)
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+                val output = dequeueOutput.invoke(decoder)
+                    as? androidx.media3.decoder.SimpleDecoderOutputBuffer
+                if (output != null) {
+                    progressed = true
+                    if (output.isEndOfStream) {
+                        outputDone = true
+                    } else {
+                        val sampleRate = getSampleRate.invoke(decoder) as Int
+                        val channels = (getChannelCount.invoke(decoder) as Int)
+                            .coerceAtLeast(1)
+                        val encoding = getEncoding.invoke(decoder) as Int
+                        if (analyzer == null && sampleRate > 0) {
+                            val expected = if (track.durationMs > 0) {
+                                sampleRate.toLong() * track.durationMs / 1000
+                            } else 0L
+                            analyzer = AudioAnalyzer(sampleRate, channels, expected)
+                        }
+                        val buffer = output.data
+                        if (analyzer != null && buffer != null && buffer.remaining() > 0) {
+                            val samples = when (encoding) {
+                                AudioFormat.ENCODING_PCM_FLOAT -> {
+                                    val fb = buffer.order(
+                                        java.nio.ByteOrder.LITTLE_ENDIAN
+                                    ).asFloatBuffer()
+                                    FloatArray(fb.remaining()).also { fb.get(it) }
+                                }
+                                AudioFormat.ENCODING_PCM_32BIT -> {
+                                    val ib = buffer.order(
+                                        java.nio.ByteOrder.LITTLE_ENDIAN
+                                    ).asIntBuffer()
+                                    FloatArray(ib.remaining()) {
+                                        ib.get(it) / 2147483648f
+                                    }
+                                }
+                                AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                                    val count = buffer.remaining() / 3
+                                    FloatArray(count) { i ->
+                                        val o = buffer.position() + i * 3
+                                        val v = (buffer.get(o).toInt() and 0xFF) or
+                                            ((buffer.get(o + 1).toInt() and 0xFF) shl 8) or
+                                            (buffer.get(o + 2).toInt() shl 16)
+                                        v / 8388608f
+                                    }
+                                }
+                                else -> { // 16-bit little endian
+                                    val sb = buffer.order(
+                                        java.nio.ByteOrder.LITTLE_ENDIAN
+                                    ).asShortBuffer()
+                                    FloatArray(sb.remaining()).also { out ->
+                                        for (i in out.indices) {
+                                            out[i] = sb.get(i) / 32768f
+                                        }
+                                    }
+                                }
+                            }
+                            val frames = samples.size / channels
+                            if (frames > 0) analyzer.feed(samples, frames)
+                        }
+                    }
+                    output.release()
+                }
+                if (!progressed) Thread.sleep(2)
+            }
+            return analyzer?.finish()
+        } finally {
+            runCatching {
+                decoder?.javaClass?.getMethod("release")?.invoke(decoder)
+            }
+            runCatching { extractor.release() }
+        }
+    }
+
+    private fun decodeAndAnalyze(track: Track): AudioAnalysisResult? {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        try {
+            extractor.setDataSource(appContext, Uri.parse(track.uri), null)
+            var trackIndex = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val f = extractor.getTrackFormat(i)
+                val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/")) { trackIndex = i; format = f; break }
+            }
+            if (trackIndex < 0 || format == null) return null
+            extractor.selectTrack(trackIndex)
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: return null
+            codec = MediaCodec.createDecoderByType(mime)
+            // Ask for float PCM where supported; fall back to 16-bit.
+            val outFormat = MediaFormat.createAudioFormat(
+                mime,
+                format.getInteger(MediaFormat.KEY_SAMPLE_RATE),
+                format.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
+            )
+            runCatching {
+                outFormat.setInteger(
+                    MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_FLOAT,
+                )
+            }
+            // Copy codec-specific data so the decoder can initialise.
+            for (i in 0 until 4) {
+                val key = "csd-$i"
+                if (format.containsKey(key)) {
+                    format.getByteBuffer(key)?.let { outFormat.setByteBuffer(key, it) }
+                }
+            }
+            codec.configure(outFormat, null, null, 0)
+            codec.start()
+            var analyzer: AudioAnalyzer? = null
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            val deadline = System.currentTimeMillis() + 10 * 60 * 1000L
+            while (!outputDone && System.currentTimeMillis() < deadline) {
+                if (!inputDone) {
+                    val inIndex = codec.dequeueInputBuffer(10_000)
+                    if (inIndex >= 0) {
+                        val buffer = codec.getInputBuffer(inIndex)
+                        val size = if (buffer == null) -1 else extractor.readSampleData(buffer, 0)
+                        if (size < 0) {
+                            codec.queueInputBuffer(
+                                inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                            )
+                            inputDone = true
+                        } else {
+                            codec.queueInputBuffer(inIndex, 0, size, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+                val outIndex = codec.dequeueOutputBuffer(info, 10_000)
+                when {
+                    outIndex >= 0 -> {
+                        val outFormatNow = codec.outputFormat
+                        val sampleRate = outFormatNow.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        val channels = outFormatNow.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        val encoding = if (outFormatNow.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                            outFormatNow.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                        } else {
+                            AudioFormat.ENCODING_PCM_16BIT
+                        }
+                        if (analyzer == null) {
+                            val expected = if (track.durationMs > 0) {
+                                sampleRate.toLong() * track.durationMs / 1000
+                            } else 0L
+                            analyzer = AudioAnalyzer(sampleRate, channels, expected)
+                        }
+                        val buffer = codec.getOutputBuffer(outIndex)
+                        if (buffer != null && info.size > 0) {
+                            buffer.position(info.offset)
+                            buffer.limit(info.offset + info.size)
+                            val samples = when (encoding) {
+                                AudioFormat.ENCODING_PCM_FLOAT -> {
+                                    val fb = buffer.asFloatBuffer()
+                                    FloatArray(fb.remaining()).also { fb.get(it) }
+                                }
+                                AudioFormat.ENCODING_PCM_8BIT -> {
+                                    val arr = ByteArray(buffer.remaining())
+                                    buffer.get(arr)
+                                    FloatArray(arr.size) { ((arr[it].toInt() and 0xFF) - 128) / 128f }
+                                }
+                                else -> { // 16-bit little endian
+                                    val sb = buffer.order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                                        .asShortBuffer()
+                                    FloatArray(sb.remaining()).also { out ->
+                                        for (i in out.indices) out[i] = sb.get(i) / 32768f
+                                    }
+                                }
+                            }
+                            val frames = samples.size / channels.coerceAtLeast(1)
+                            if (frames > 0) analyzer.feed(samples, frames)
+                        }
+                        codec.releaseOutputBuffer(outIndex, false)
+                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
+                            outputDone = true
+                        }
+                    }
+                    outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> Unit
+                }
+            }
+            return analyzer?.finish()
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { extractor.release() }
+        }
     }
 
     // ---- ByteSource over a content uri ----
@@ -1256,6 +2222,8 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
         const val RECENT_LIMIT = 100
         const val PROGRESS_EVERY = 50
         const val PERSIST_DEBOUNCE_MS = 2_000L
+        const val SPEC_FLUSH_MS = 2_500L
+        const val ARTWORK_DISK_LIMIT_BYTES = 80L * 1024 * 1024
         const val DYNAMIC_ALBUM_NAME_PRIORITY = 10
 
         val ALBUM_ART_URI: Uri = Uri.parse("content://media/external/audio/albumart")
@@ -1292,6 +2260,11 @@ class LibraryRepositoryImpl(context: Context) : LibraryRepository {
             "audio/x-dsf", "audio/dsf", "audio/x-dff", "audio/dff",
         )
 
-        val VIDEO_EXTENSIONS = setOf("mp4", "mov", "webm")
+        val VIDEO_EXTENSIONS = setOf("mp4", "mov", "webm", "m4v")
+
+        /** Formats whose tags TagExtractor can read for artistEn. */
+        val TAG_EXTENSIONS = setOf(
+            "flac", "m4a", "mp4", "mp3", "ogg", "oga", "opus", "wav", "aiff", "aif",
+        )
     }
 }

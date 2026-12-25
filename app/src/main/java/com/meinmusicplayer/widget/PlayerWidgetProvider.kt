@@ -34,7 +34,7 @@ class PlayerWidgetProvider : AppWidgetProvider() {
     private fun updateWidget(context: Context, manager: AppWidgetManager, widgetId: Int) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val title = prefs.getString("title", null) ?: "Mein Player"
-        val artist = prefs.getString("artist", null) ?: "純本地播放"
+        val artist = prefs.getString("artist", null) ?: "Mein Player"
         val isPlaying = prefs.getBoolean("isPlaying", false)
 
         val views = RemoteViews(context.packageName, R.layout.widget_player)

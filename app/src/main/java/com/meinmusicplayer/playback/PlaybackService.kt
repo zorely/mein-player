@@ -11,6 +11,9 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer
 import androidx.media3.decoder.ffmpeg.FfmpegLibrary
+import androidx.media3.decoder.mpegh.MpeghAudioRenderer
+import androidx.media3.decoder.mpegh.MpeghLibrary
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
@@ -52,8 +55,21 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        // The service is started by the UI connecting on cold start; a
+        // failure here must never crash the whole app. If player/session
+        // creation fails, onGetSession returns null and the controller
+        // connection fails gracefully while the UI stays up.
+        runCatching { createPlayerAndSession() }
+            .onFailure { android.util.Log.e("MeinPlayer", "PlaybackService init failed", it) }
+    }
 
-        val exoPlayer = ExoPlayer.Builder(this, AlacSoftDecodeRenderersFactory(this))
+    private var audioSink: DefaultAudioSink? = null
+    private var deviceCallback: android.media.AudioDeviceCallback? = null
+
+    private fun createPlayerAndSession() {
+        AudioFxSettings.load(this)
+
+        val exoPlayer = ExoPlayer.Builder(this, AlacSoftDecodeRenderersFactory(this) { audioSink = it })
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -67,7 +83,23 @@ class PlaybackService : MediaSessionService() {
         player = exoPlayer
 
         exoPlayer.addListener(object : Player.Listener {
+            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                val rate = tracks.groups.firstOrNull { it.isSelected }
+                    ?.getTrackFormat(0)?.sampleRate ?: 0
+                DacOutput.apply(this@PlaybackService, audioSink, rate)
+            }
+
             override fun onPlayerError(error: PlaybackException) {
+                // Record the real error code/cause for Settings diagnostics
+                // (the toast alone said only "Unexpected runtime error").
+                runCatching {
+                    java.io.File(filesDir, "playback-error.txt").writeText(
+                        "播放錯誤\n時間：${java.util.Date()}\n" +
+                            "錯誤碼：${error.errorCodeName} (${error.errorCode})\n" +
+                            "訊息：${error.message}\n原因：${error.cause}\n" +
+                            android.util.Log.getStackTraceString(error)
+                    )
+                }
                 // Deliberately do nothing here: no automatic skip, no retry
                 // loop. The controller shows a Traditional Chinese message
                 // and the user decides what to play next.
@@ -87,14 +119,33 @@ class PlaybackService : MediaSessionService() {
             .setSessionActivity(sessionActivity)
             .build()
 
+        runCatching {
+            val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+            val cb = object : android.media.AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(addedDevices: Array<out android.media.AudioDeviceInfo>?) {
+                    DacOutput.apply(this@PlaybackService, audioSink, 0)
+                }
+                override fun onAudioDevicesRemoved(removedDevices: Array<out android.media.AudioDeviceInfo>?) {
+                    DacOutput.apply(this@PlaybackService, audioSink, 0)
+                }
+            }
+            deviceCallback = cb
+            am.registerAudioDeviceCallback(cb, android.os.Handler(mainLooper))
+            DacOutput.apply(this, audioSink, 0)
+        }
+
         // Media-style notification with transport controls; headset / media
         // button events are routed through the session by Media3.
-        setMediaNotificationProvider(
-            DefaultMediaNotificationProvider.Builder(this)
-                .setNotificationId(NOTIFICATION_ID)
-                .setChannelId(NOTIFICATION_CHANNEL_ID)
-                .build()
-        )
+        runCatching {
+            setMediaNotificationProvider(
+                DefaultMediaNotificationProvider.Builder(this)
+                    .setNotificationId(NOTIFICATION_ID)
+                    .setChannelId(NOTIFICATION_CHANNEL_ID)
+                    .build()
+            )
+        }.onFailure {
+            android.util.Log.e("MeinPlayer", "Notification provider failed", it)
+        }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
@@ -111,6 +162,11 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        runCatching {
+            val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+            deviceCallback?.let { am.unregisterAudioDeviceCallback(it) }
+        }
+
         mediaSession?.run {
             player.release()
             release()
@@ -132,8 +188,10 @@ class PlaybackService : MediaSessionService() {
  * 1. the platform ALAC decoder is hidden, forcing FFmpeg for ALAC;
  * 2. an [FfmpegAudioRenderer] is present even if reflective loading failed.
  */
-private class AlacSoftDecodeRenderersFactory(context: Context) :
-    DefaultRenderersFactory(context) {
+private class AlacSoftDecodeRenderersFactory(
+    context: Context,
+    private val onSink: (DefaultAudioSink) -> Unit,
+) : DefaultRenderersFactory(context) {
 
     init {
         setExtensionRendererMode(EXTENSION_RENDERER_MODE_ON)
@@ -144,9 +202,13 @@ private class AlacSoftDecodeRenderersFactory(context: Context) :
         // shown in the UI always comes from the file, never from output.
         setEnableAudioFloatOutput(true)
         setMediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
-            if (mimeType == MimeTypes.AUDIO_ALAC) {
-                // Hide platform ALAC: MediaCodecAudioRenderer then reports
-                // ALAC as unsupported and the FFmpeg renderer takes it.
+            if (mimeType == MimeTypes.AUDIO_ALAC || mimeType == MimeTypes.AUDIO_AAC) {
+                // Hide platform ALAC/AAC: MediaCodecAudioRenderer then
+                // reports them unsupported and the FFmpeg renderer takes
+                // them. Platform AAC on the user's device dies with an
+                // unspecified "Unexpected runtime error" on iTunes AAC
+                // (v1.0.23 screenshot); FFmpeg AAC is the proven path,
+                // same as ALAC.
                 emptyList()
             } else {
                 MediaCodecSelector.DEFAULT.getDecoderInfos(
@@ -154,6 +216,22 @@ private class AlacSoftDecodeRenderersFactory(context: Context) :
                 )
             }
         }
+    }
+
+    override fun buildAudioSink(
+        context: Context,
+        enableFloatOutput: Boolean,
+        enableAudioTrackPlaybackParams: Boolean,
+    ): AudioSink {
+        val sink = DefaultAudioSink.Builder(context)
+            .setEnableFloatOutput(enableFloatOutput)
+            .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+            .setAudioProcessors(
+                arrayOf(VolumeBalanceProcessor(), VinylProcessor())
+            )
+            .build()
+        onSink(sink)
+        return sink
     }
 
     override fun buildAudioRenderers(
@@ -176,9 +254,34 @@ private class AlacSoftDecodeRenderersFactory(context: Context) :
             eventListener,
             out,
         )
+        // MPEG-H (360RA): two coexisting software decoders, Fraunhofer
+        // (Media3 decoder_mpegh) and Ittiam libmpegh (native 24/32-bit).
+        // Settings choose which is tried first; the other stays as
+        // fallback. Default (and "auto") is libmpegh at native 32-bit
+        // (user: 原生輸入多少輸出多少); Fraunhofer only first when
+        // explicitly chosen. Failure to load either must not crash.
+        val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val choice = prefs.getString("mpegh_decoder", "libmpegh") ?: "libmpegh"
+        val pcmBits = if (prefs.getInt("mpegh_pcm_bits", 32) == 24) 24 else 32
+        val fraunhofer = if (runCatching { MpeghLibrary.isAvailable() }.getOrDefault(false)) {
+            runCatching { MpeghAudioRenderer(eventHandler, eventListener, audioSink) }.getOrNull()
+        } else null
+        val libmpegh = if (LibMpeghLibrary.isAvailable) {
+            runCatching {
+                LibMpeghAudioRenderer(eventHandler, eventListener, audioSink, pcmBits)
+            }.getOrNull()
+        } else null
+        val ordered = if (choice == "fraunhofer") {
+            listOfNotNull(fraunhofer, libmpegh)
+        } else {
+            listOfNotNull(libmpegh, fraunhofer)
+        }
+        out.addAll(0, ordered)
         val hasFfmpeg = out.any { it is FfmpegAudioRenderer }
         if (!hasFfmpeg && runCatching { FfmpegLibrary.isAvailable() }.getOrDefault(false)) {
-            out.add(FfmpegAudioRenderer(eventHandler, eventListener, audioSink))
+            // Optional software decoder: a native load failure must not
+            // crash the service; platform decoders still play most formats.
+            runCatching { out.add(FfmpegAudioRenderer(eventHandler, eventListener, audioSink)) }
         }
     }
 }
